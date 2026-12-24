@@ -139,14 +139,18 @@ fn read_page_copy() {
             pump::nudge_pump();
         }
     }
-    // An empty text (`navigator.clipboard.writeText('')`) makes no `Mirror`: held as the page's, it would hide the next copy.
-    gtk_clipboard().request_text(|clipboard, text| match text.filter(|text| !text.is_empty()) {
-        Some(text) => copied(Some(ClipboardItem::new_string(text.to_owned()))),
+    gtk_clipboard().request_text(|clipboard, text| match page_text(text) {
+        Some(item) => copied(Some(item)),
         None => clipboard.request_contents(&gdk::Atom::intern("image/png"), |_, selection| {
             let png = selection.data();
             copied((!png.is_empty()).then(|| ClipboardItem { entries: vec![ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png))] }));
         }),
     });
+}
+
+/// An empty text (`navigator.clipboard.writeText('')`) makes no `Mirror`: held as the page's, it would hide the next copy.
+fn page_text(text: Option<&str>) -> Option<ClipboardItem> {
+    text.filter(|text| !text.is_empty()).map(|text| ClipboardItem::new_string(text.to_owned()))
 }
 
 /// What GTK's CLIPBOARD offers of GPUI's: its text, else its image in the image's own format. GPUI reads a Wayland
@@ -227,7 +231,7 @@ impl Drop for Mirror {
 mod tests {
     use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
 
-    use super::{Holder, Offer, is_wayland};
+    use super::{Holder, Offer, is_wayland, page_text};
 
     #[test]
     fn only_gdks_wayland_display_has_a_clipboard_apart_from_gpuis() {
@@ -262,6 +266,13 @@ mod tests {
         assert_eq!(Holder::Nobody.look(true), (Holder::Page, true));
         assert_eq!(Holder::Page.look(true), (Holder::Page, false));
         assert_eq!(Holder::Mirror.look(true), (Holder::Mirror, false));
+    }
+
+    #[test]
+    fn a_text_copied_after_an_empty_one_is_seen() {
+        let after_empty = Holder::read(page_text(Some("")).is_some());
+        assert_eq!(after_empty.look(true), (Holder::Page, true));
+        assert_eq!(page_text(Some("a")), Some(ClipboardItem::new_string("a".into())));
     }
 
     #[test]
