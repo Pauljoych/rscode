@@ -17,7 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use gpui::{App, ClipboardEntry, ClipboardItem};
+use gpui::{App, ClipboardEntry, ClipboardItem, Image, ImageFormat};
 use gtk::gdk;
 use gtk::prelude::*;
 
@@ -37,15 +37,17 @@ thread_local! {
 #[derive(Default)]
 struct Pending {
     pastes: Vec<Weak<Offscreen>>,
-    /// The text of what the page copied.
-    copied: Option<String>,
+    /// What the page copied: its text, else its image.
+    copied: Option<ClipboardItem>,
 }
 
 /// Whose contents GTK's CLIPBOARD has, of this process's: GDK forgets them when another program takes the selection
 /// (`wl_data_source.cancelled`), and GTK never reads that program's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Holder {
-    /// None of the process's: nothing was copied here yet, or another program has the selection.
+    /// None of the process's: nothing was copied here yet, or another program has the selection. Also the page's when
+    /// they gave nothing to read, so that the next look reads them again: GTK does not tell when the page replaces its
+    /// own contents.
     Nobody,
     Mirror,
     /// The page's, already read.
@@ -61,6 +63,11 @@ impl Holder {
             (Holder::Nobody, true) => (Holder::Page, true),
             (holder, true) => (holder, false),
         }
+    }
+
+    /// The holder after reading what the page copied, which gave a text or an image or not.
+    fn read(gave: bool) -> Self {
+        if gave { Holder::Page } else { Holder::Nobody }
     }
 }
 
@@ -91,39 +98,54 @@ fn gtk_clipboard() -> gtk::Clipboard {
     gtk::Clipboard::get(&gdk::Atom::intern("CLIPBOARD"))
 }
 
-/// Run by `pump_gtk` after GTK's events, with the `App`: hands GPUI the text the page copied, and fills GTK's CLIPBOARD
+/// Run by `pump_gtk` after GTK's events, with the `App`: hands GPUI what the page copied, and fills GTK's CLIPBOARD
 /// with GPUI's before each pending paste. GTK sends no `owner-change` for its own process's change on Wayland, so each
 /// run looks whether the page took the CLIPBOARD (`Holder::look`), which asks GDK's own record and no compositor.
 pub(super) fn sync(cx: &mut App) {
     let (holder, page_copied) = HOLDER.get().look(gdk::selection_owner_get(&gdk::Atom::intern("CLIPBOARD")).is_some());
     HOLDER.set(holder);
     if page_copied {
-        // The process's own contents answer at once, inside `request_text`.
-        gtk_clipboard().request_text(|_, text| {
-            PENDING.with(|pending| pending.borrow_mut().copied = text.map(str::to_owned));
-            pump::nudge_pump();
-        });
+        read_page_copy();
     }
     let (pastes, copied) = PENDING.with(|pending| {
         let mut pending = pending.borrow_mut();
         (std::mem::take(&mut pending.pastes), pending.copied.take())
     });
-    if let Some(text) = copied {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        // In place of the page's contents, so that its next copy is seen.
-        Mirror::set(Offer::Text(text));
+    if let Some(item) = copied {
+        // GPUI offers other programs no image.
+        if item.text().is_some() {
+            cx.write_to_clipboard(item.clone());
+        }
+        // In place of the page's contents, so that its next copy is seen and GPUI can read this one.
+        Mirror::set(item, cx);
     }
     for view in pastes {
         let Some(view) = view.upgrade() else { continue };
-        match cx.read_from_clipboard().as_ref().and_then(Offer::of) {
-            Some(offer) => Mirror::set(offer),
-            // Nothing a page can paste: an earlier paste's contents must not go in instead.
-            None if HOLDER.get() == Holder::Mirror => gtk_clipboard().clear(),
-            None => {}
+        // Without a text or an image to paste, GTK's CLIPBOARD may still have an earlier paste's or another page's.
+        if cx.read_from_clipboard().is_some_and(|item| Mirror::set(item, cx)) {
+            view.paste_from_gtk();
+            pump::nudge_pump();
         }
-        view.paste_from_gtk();
-        pump::nudge_pump();
     }
+}
+
+/// Reads what the page put in GTK's CLIPBOARD, its text, else its image, for `sync` to hand GPUI. The process's own
+/// contents answer at once, inside each request.
+fn read_page_copy() {
+    fn copied(item: Option<ClipboardItem>) {
+        HOLDER.set(Holder::read(item.is_some()));
+        if item.is_some() {
+            PENDING.with(|pending| pending.borrow_mut().copied = item);
+            pump::nudge_pump();
+        }
+    }
+    gtk_clipboard().request_text(|clipboard, text| match text {
+        Some(text) => copied(Some(ClipboardItem::new_string(text.to_owned()))),
+        None => clipboard.request_contents(&gdk::Atom::intern("image/png"), |_, selection| {
+            let png = selection.data();
+            copied((!png.is_empty()).then(|| ClipboardItem { entries: vec![ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png))] }));
+        }),
+    });
 }
 
 /// What GTK's CLIPBOARD offers of GPUI's: its text, else its image in the image's own format. GPUI reads a Wayland
@@ -162,11 +184,13 @@ struct Mirror {
 }
 
 impl Mirror {
-    fn set(offer: Offer) {
-        // Where the compositor takes GTK's selection, GPUI is offered it too: the mark (gpui_linux's `mirror_mime`) keeps
-        // GPUI from asking for it, which would wait 4 s for this very thread to write it.
-        let mark = format!("mirror/{}", std::process::id());
-        let targets: Vec<gtk::TargetEntry> = offer.targets().into_iter().chain([mark.as_str()]).map(|target| gtk::TargetEntry::new(target, gtk::TargetFlags::empty(), 0)).collect();
+    /// Gives GTK's CLIPBOARD the text or the image of `item`; false when it has neither or GTK refuses.
+    fn set(item: ClipboardItem, cx: &App) -> bool {
+        let Some(offer) = Offer::of(&item) else { return false };
+        // Where the compositor takes GTK's selection, GPUI is offered it too and reads `item` for this target: asking
+        // GTK would wait 4 s for this very thread to write it.
+        let mark = cx.mirror_clipboard(item);
+        let targets: Vec<gtk::TargetEntry> = offer.targets().into_iter().chain(mark.as_deref()).map(|target| gtk::TargetEntry::new(target, gtk::TargetFlags::empty(), 0)).collect();
         let mirror = Mirror { offer };
         REPLACING.set(true);
         let set = gtk_clipboard().set_with_data(&targets, move |_, selection, _| mirror.serve(selection));
@@ -176,6 +200,7 @@ impl Mirror {
         } else {
             eprintln!("[webview] GTK took no clipboard contents: the views' copies stay in GTK");
         }
+        set
     }
 
     fn serve(&self, selection: &gtk::SelectionData) {
@@ -236,5 +261,12 @@ mod tests {
         assert_eq!(Holder::Nobody.look(true), (Holder::Page, true));
         assert_eq!(Holder::Page.look(true), (Holder::Page, false));
         assert_eq!(Holder::Mirror.look(true), (Holder::Mirror, false));
+    }
+
+    #[test]
+    fn a_text_copied_after_contents_without_text_or_image_is_seen() {
+        let (_, copied) = Holder::read(false).look(true);
+        assert!(copied);
+        assert_eq!(Holder::read(true).look(true), (Holder::Page, false));
     }
 }

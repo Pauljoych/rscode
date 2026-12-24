@@ -25,14 +25,15 @@ pub(crate) struct Clipboard {
     connection: Connection,
     loop_handle: LoopHandle<'static, ()>,
     self_mime: String,
-    /// Offered by the app's other connection (GTK's) beside what the app read here and gave it.
-    mirror_mime: String,
 
     // Internal clipboard
     contents: Option<ClipboardItem>,
     /// Data under other MIME types, offered beside `contents`.
     formats: Vec<(String, Vec<u8>)>,
     primary_contents: Option<ClipboardItem>,
+    /// What the app last put on the clipboard through its other connection (GTK's), and the MIME type that names it.
+    mirror: Option<(String, ClipboardItem)>,
+    mirrors: u64,
 
     // External clipboard
     cached_read: Option<ClipboardItem>,
@@ -145,11 +146,12 @@ impl Clipboard {
             connection,
             loop_handle,
             self_mime: format!("pid/{}", std::process::id()),
-            mirror_mime: format!("mirror/{}", std::process::id()),
 
             contents: None,
             formats: Vec::new(),
             primary_contents: None,
+            mirror: None,
+            mirrors: 0,
 
             cached_read: None,
             current_offer: None,
@@ -161,6 +163,14 @@ impl Clipboard {
     pub(super) fn set(&mut self, item: Option<ClipboardItem>, formats: Vec<(String, Vec<u8>)>) {
         self.contents = item;
         self.formats = formats;
+    }
+
+    /// `App::mirror_clipboard`: a type of its own for each item, so an offer is never read as another item.
+    pub(super) fn mirror(&mut self, item: ClipboardItem) -> String {
+        self.mirrors += 1;
+        let mime = format!("mirror/{}-{}", std::process::id(), self.mirrors);
+        self.mirror = Some((mime.clone(), item));
+        mime
     }
 
     pub(super) fn contents(&self) -> Option<&ClipboardItem> {
@@ -176,13 +186,7 @@ impl Clipboard {
     }
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
-        // A mirror holds what the last read gave the app, so that read still stands.
-        if !data_offer
-            .as_ref()
-            .is_some_and(|offer| offer.has_mime_type(&self.mirror_mime))
-        {
-            self.cached_read = None;
-        }
+        self.cached_read = None;
         self.current_offer = data_offer;
     }
 
@@ -222,9 +226,15 @@ impl Clipboard {
             return Some(cached);
         }
 
-        // A mirror of the app's own copy too: this thread would have to write what it waits for here.
-        if offer.has_mime_type(&self.self_mime) || offer.has_mime_type(&self.mirror_mime) {
+        if offer.has_mime_type(&self.self_mime) {
             return self.contents.clone();
+        }
+
+        // This thread would have to write what it waits for below.
+        if let Some((mime, item)) = &self.mirror
+            && offer.has_mime_type(mime)
+        {
+            return Some(item.clone());
         }
 
         let item = offer
