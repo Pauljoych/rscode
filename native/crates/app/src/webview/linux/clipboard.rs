@@ -139,7 +139,8 @@ fn read_page_copy() {
             pump::nudge_pump();
         }
     }
-    gtk_clipboard().request_text(|clipboard, text| match text {
+    // An empty text (`navigator.clipboard.writeText('')`) makes no `Mirror`: held as the page's, it would hide the next copy.
+    gtk_clipboard().request_text(|clipboard, text| match text.filter(|text| !text.is_empty()) {
         Some(text) => copied(Some(ClipboardItem::new_string(text.to_owned()))),
         None => clipboard.request_contents(&gdk::Atom::intern("image/png"), |_, selection| {
             let png = selection.data();

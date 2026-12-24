@@ -230,11 +230,12 @@ impl Clipboard {
             return self.contents.clone();
         }
 
-        // This thread would have to write what it waits for below.
+        // This thread would have to write what it waits for below. Cached, as the next mirror is there before its offer.
         if let Some((mime, item)) = &self.mirror
             && offer.has_mime_type(mime)
         {
-            return Some(item.clone());
+            self.cached_read = Some(item.clone());
+            return self.cached_read.clone();
         }
 
         let item = offer
@@ -301,5 +302,31 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use wayland_client::Proxy;
+
+    use super::*;
+
+    #[test]
+    fn a_second_read_before_the_next_offer_gives_the_mirrored_item_again() {
+        let (socket, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(socket).unwrap();
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let mut clipboard = Clipboard::new(connection.clone(), event_loop.handle());
+        let copied = ClipboardItem::new_string("copied".into());
+        let mut offer = DataOffer::new(WlDataOffer::inert(connection.backend().downgrade()));
+        offer.add_mime_type(TEXT_MIME_TYPES[0].into());
+        offer.add_mime_type(clipboard.mirror(copied.clone()));
+        clipboard.set_offer(Some(offer));
+
+        assert_eq!(clipboard.read(), Some(copied.clone()));
+        clipboard.mirror(copied.clone());
+        assert_eq!(clipboard.read(), Some(copied));
     }
 }
