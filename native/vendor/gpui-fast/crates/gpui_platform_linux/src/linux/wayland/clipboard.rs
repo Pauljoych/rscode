@@ -25,6 +25,8 @@ pub(crate) struct Clipboard {
     connection: Connection,
     loop_handle: LoopHandle<'static, ()>,
     self_mime: String,
+    /// Offered by the app's other connection (GTK's) beside what the app read here and gave it.
+    mirror_mime: String,
 
     // Internal clipboard
     contents: Option<ClipboardItem>,
@@ -143,6 +145,7 @@ impl Clipboard {
             connection,
             loop_handle,
             self_mime: format!("pid/{}", std::process::id()),
+            mirror_mime: format!("mirror/{}", std::process::id()),
 
             contents: None,
             formats: Vec::new(),
@@ -173,7 +176,13 @@ impl Clipboard {
     }
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
-        self.cached_read = None;
+        // A mirror holds what the last read gave the app, so that read still stands.
+        if !data_offer
+            .as_ref()
+            .is_some_and(|offer| offer.has_mime_type(&self.mirror_mime))
+        {
+            self.cached_read = None;
+        }
         self.current_offer = data_offer;
     }
 
@@ -213,7 +222,8 @@ impl Clipboard {
             return Some(cached);
         }
 
-        if offer.has_mime_type(&self.self_mime) {
+        // A mirror of the app's own copy too: this thread would have to write what it waits for here.
+        if offer.has_mime_type(&self.self_mime) || offer.has_mime_type(&self.mirror_mime) {
             return self.contents.clone();
         }
 
