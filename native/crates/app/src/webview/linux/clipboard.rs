@@ -111,18 +111,19 @@ pub(super) fn sync(cx: &mut App) {
         let mut pending = pending.borrow_mut();
         (std::mem::take(&mut pending.pastes), pending.copied.take())
     });
-    if let Some(item) = copied {
+    let mirrored = copied.is_some_and(|item| {
         // GPUI offers other programs no image.
         if item.text().is_some() {
             cx.write_to_clipboard(item.clone());
         }
         // In place of the page's contents, so that its next copy is seen and GPUI can read this one.
-        Mirror::set(item, cx);
-    }
+        Mirror::set(item, cx)
+    });
     for view in pastes {
         let Some(view) = view.upgrade() else { continue };
-        // Without a text or an image to paste, GTK's CLIPBOARD may still have an earlier paste's or another page's.
-        if cx.read_from_clipboard().is_some_and(|item| Mirror::set(item, cx)) {
+        // GPUI still reads the offer from before a copy of this run. Without a text or an image to paste, GTK's CLIPBOARD
+        // may still have an earlier paste's or another page's.
+        if mirrored || cx.read_from_clipboard().is_some_and(|item| Mirror::set(item, cx)) {
             view.paste_from_gtk();
             pump::nudge_pump();
         }
